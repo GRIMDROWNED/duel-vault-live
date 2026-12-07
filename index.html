@@ -140,6 +140,8 @@ footer { font-size: .78rem; color: var(--muted); }
         <div class="hud"><span id="hud">Camera off</span></div>
       </div>
       <div class="controls">
+        <button class="btn primary" id="snapBtn" title="Take a sharp, autofocused photo and read it">Snap</button>
+        <input type="file" id="snapInput" accept="image/*" capture="environment" hidden>
         <button class="btn" id="pauseBtn" aria-pressed="false" disabled>Pause</button>
         <select id="camSel" aria-label="Camera" hidden></select>
         <button class="btn" id="torchBtn" aria-pressed="false" hidden>Light</button>
@@ -218,26 +220,28 @@ function priceFor(card) {
 }
 
 /* ---------- reading set codes from OCR text ---------- */
-const DIGIT = { O: "0", Q: "0", D: "0", U: "0", I: "1", L: "1", T: "1", S: "5", B: "8", Z: "2", G: "6" };
-const variants = (s, map) => { let out = [""]; for (const ch of s) { const alts = [ch]; if (map[ch]) alts.push(map[ch]); out = out.flatMap(o => alts.map(a => o + a)); if (out.length > 64) break; } return out; };
-const PREFIX_SWAP = { "0": "O", O: "0", "1": "I", I: "1", "5": "S", S: "5", "8": "B", B: "8" };
+// Look-alike characters the reader confuses. Every candidate is checked against the real set-code list.
+const DIGIT = { O: "0", Q: "0", D: "0", U: "0", C: "0", I: "1", L: "1", T: "1", J: "1", S: "5", B: "8", Z: "2", G: ["6", "0"], A: "4", Y: "7" };
+const variants = (s, map) => { let out = [""]; for (const ch of s) { const alts = [ch, ...[].concat(map[ch] || [])]; out = out.flatMap(o => alts.map(a => o + a)); if (out.length > 96) break; } return out; };
+const PREFIX_SWAP = { "0": "O", O: "0", "1": ["I", "L"], I: "1", "5": "S", S: "5", "8": "B", B: "8", C: "L", "6": "G", G: "6", "2": "Z" };
 const REGIONS = ["EN", "E", "", "DE", "FR", "IT", "SP", "PT", "AE", "JP", "KR"];
 function codesIn(text) {
-  const t = String(text || "").toUpperCase().replace(/[–—_~=]/g, "-").replace(/[ \t]+/g, "");
+  const t = String(text || "").toUpperCase().replace(/[–—_~=]/g, "-").replace(/[|!\[\]]/g, "I").replace(/[^A-Z0-9\-]+/g, "");
   const found = new Set();
+  // Letters the reader commonly splits or merges: M -> "VI"/"IV"/"NI"/"RN", W -> "VV", D -> "CL"
+  const MULTI = [["IVI", "M"], ["VI", "M"], ["IV", "M"], ["NI", "M"], ["RN", "M"], ["VV", "W"], ["CL", "D"]];
+  const preAlts = (p) => { const out = new Set([p]); for (const [a, b] of MULTI) if (p.includes(a)) out.add(p.replace(a, b)); return [...out].flatMap(q => variants(q, PREFIX_SWAP).slice(0, 8)); };
+  const regAlts = (r) => /^[EF3BIL][NMHW]$/.test(r) ? [r, "EN"] : /^[NMH]$/.test(r) ? [r, "EN"] : r === "" ? ["", "EN"] : /^[EF3]$/.test(r) ? [r, "E", "EN"] : [r];
   // Around every dash: the prefix is up to 8 chars on the left, then region (0-2 chars) + 3-char number on the right.
   // Try every split and keep only codes that exist, which filters out OCR noise glued on either side.
   for (let i = t.indexOf("-"); i !== -1; i = t.indexOf("-", i + 1)) {
     const left = (t.slice(Math.max(0, i - 8), i).match(/[A-Z0-9]+$/) || [""])[0];
     const right = (t.slice(i + 1, i + 7).match(/^[A-Z0-9]+/) || [""])[0];
     if (left.length < 2 || right.length < 3) continue;
-    const pres = []; for (let k = 0; k <= left.length - 2 && k < 5; k++) pres.push(...variants(left.slice(k), PREFIX_SWAP).slice(0, 16));
+    const pres = []; for (let k = 0; k <= left.length - 2 && k < 5; k++) pres.push(...preAlts(left.slice(k)));
     for (let rl = 0; rl <= 2 && rl + 3 <= right.length; rl++) {
       const rawReg = right.slice(0, rl), nums = variants(right.slice(rl, rl + 3), DIGIT).filter(n => /^[A-Z]?\d{2,3}$/.test(n));
-      const regs = [rawReg];
-      if (/^[EF3B][NMHW]$/.test(rawReg)) regs.push("EN");
-      if (rawReg === "") regs.push("EN");
-      if (/^[EF3]$/.test(rawReg)) regs.push("E", "EN");
+      const regs = regAlts(rawReg);
       for (const pre of pres) for (const reg of regs) for (const num of nums) { const k = `${pre}-${reg}${num}`; if (byCode.has(k)) found.add(k); }
     }
   }
@@ -247,8 +251,8 @@ function codesIn(text) {
       const end = s + pl + rl + 3; if (end > tok.length) continue;
       const pre = tok.slice(s, s + pl), reg = tok.slice(s + pl, s + pl + rl), rawNum = tok.slice(s + pl + rl, end);
       if (!/[A-Z]/.test(pre)) continue;
-      const regs = /^[EF3B][NMHW]$/.test(reg) ? [reg, "EN"] : [reg];
-      for (const p of variants(pre, PREFIX_SWAP).slice(0, 8)) for (const r of regs) for (const n of variants(rawNum, DIGIT)) { if (!/^[A-Z]?\d{2,3}$/.test(n)) continue; const k = `${p}-${r}${n}`; if (byCode.has(k)) found.add(k); }
+      const regs = regAlts(reg);
+      for (const p of preAlts(pre)) for (const r of regs) for (const n of variants(rawNum, DIGIT)) { if (!/^[A-Z]?\d{2,3}$/.test(n)) continue; const k = `${p}-${r}${n}`; if (byCode.has(k)) found.add(k); }
     }
   }
   return [...found];
@@ -256,7 +260,7 @@ function codesIn(text) {
 function editionIn(text) {
   const t = String(text || "").toUpperCase().replace(/\s+/g, "");
   if (/(^|[^N])LIMITED/.test(t.replace(/UNLIMITED/g, ""))) return "limited";
-  if (/[1IL!][S5]T(ED|E0|EO)|EDITI[O0]N|[1IL]ST.?ED/.test(t)) return "first";
+  if (/[1IL!][S5]T(ED|E0|EO)|EDITI[O0]N|[1IL]ST.?ED|[1IL!][S5]T?E?D?ITI?[O0]N/.test(t)) return "first";
   return null;
 }
 
@@ -331,8 +335,7 @@ const BANDS = {
   edition: { x: .03, y: .695, w: .5, h: .075 },  // "1st Edition" / "LIMITED EDITION": under the art, left side
   pend: { x: .02, y: .905, w: .55, h: .075 },    // Pendulum cards: set code bottom left
 };
-function guide() {
-  const vw = video.videoWidth, vh = video.videoHeight;
+function guide(vw = video.videoWidth, vh = video.videoHeight) {
   let gh = vh * .8, gw = gh * 59 / 86; if (gw > vw * .92) { gw = vw * .92; gh = gw * 86 / 59; }
   return { x: (vw - gw) / 2, y: (vh - gh) / 2, w: gw, h: gh };
 }
@@ -361,13 +364,28 @@ function cameraError(e) {
   else if (e?.name === "NotReadableError") msg = "Another app is using the camera. Close it and try again.";
   $("offline").hidden = false; $("offlineMsg").textContent = msg;
 }
+// Browsers often open a wide-angle or fixed-focus lens for "environment". Prefer the phone's main back camera:
+// Android labels it "camera2 0, facing back", iPhone "Back Camera". A camera the person picks is remembered.
+const CAM_KEY = "dvl-cam";
+function pickMainBack(cams) {
+  const backs = cams.filter(c => /back|rear|environment/i.test(c.label));
+  return backs.find(c => /camera2? 0\b/i.test(c.label)) || backs.find(c => /^back camera$/i.test(c.label.trim())) || backs[0] || null;
+}
+const gum = (video) => navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1920 }, height: { ideal: 1080 }, ...video }, audio: false });
 async function startCamera(deviceId) {
   try {
     stream?.getTracks().forEach(t => t.stop());
-    const video_ = deviceId ? { deviceId: { exact: deviceId } } : { facingMode: { ideal: "environment" } };
-    const s = await navigator.mediaDevices.getUserMedia({ video: { ...video_, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
-    await useStream(s);
+    let saved = null; try { saved = localStorage.getItem(CAM_KEY); } catch {}
+    const want = deviceId || saved;
+    let s;
+    try { s = await gum(want ? { deviceId: { exact: want } } : { facingMode: { ideal: "environment" } }); }
+    catch (e) { if (!want) throw e; s = await gum({ facingMode: { ideal: "environment" } }); }
     const cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "videoinput");
+    if (!want) {
+      const best = pickMainBack(cams), cur = s.getVideoTracks()[0].getSettings().deviceId;
+      if (best?.deviceId && best.deviceId !== cur) { s.getTracks().forEach(t => t.stop()); s = await gum({ deviceId: { exact: best.deviceId } }).catch(() => gum({ facingMode: { ideal: "environment" } })); }
+    }
+    await useStream(s);
     const sel = $("camSel"); sel.replaceChildren(...cams.map((c, i) => el("option", { value: c.deviceId, text: c.label || `Camera ${i + 1}` })));
     sel.value = s.getVideoTracks()[0].getSettings().deviceId || ""; sel.hidden = cams.length < 2;
   } catch (e) { cameraError(e); }
@@ -418,12 +436,12 @@ $("finder").addEventListener("click", (ev) => {
   applyC(c).then(() => { if (m.includes("continuous") && $("focusAuto").getAttribute("aria-pressed") === "true") setTimeout(() => applyC({ focusMode: "continuous" }), 1500); });
 });
 $("startBtn").addEventListener("click", () => startCamera());
-$("camSel").addEventListener("change", () => startCamera($("camSel").value));
+$("camSel").addEventListener("change", () => { try { localStorage.setItem(CAM_KEY, $("camSel").value); } catch {} startCamera($("camSel").value); });
 $("torchBtn").addEventListener("click", async () => { const on = $("torchBtn").getAttribute("aria-pressed") !== "true"; try { await stream.getVideoTracks()[0].applyConstraints({ advanced: [{ torch: on }] }); $("torchBtn").setAttribute("aria-pressed", on); } catch { toast("This camera's light can't be switched on here."); } });
 $("pauseBtn").addEventListener("click", () => { paused = !paused; $("pauseBtn").setAttribute("aria-pressed", paused); $("pauseBtn").textContent = paused ? "Resume" : "Pause"; setHud(paused ? "Paused" : "Looking for a set code…"); });
 
 /* ---------- live recognition loop ---------- */
-let hudState = ""; const history = []; let frame = 0; let lastMode = null; let misses = 0; let cooldown = null; let choosing = false;
+let hudState = ""; const history = []; let frame = 0; let lastMode = null; let misses = 0; let stepping = false; let cooldown = null; let choosing = false;
 const edVotes = new Map();
 function setHud(text, state = "") { $("hud").textContent = text; $("hud").className = state; if (state !== hudState) { hudState = state; drawOverlay(state); } }
 async function loop() {
@@ -432,7 +450,9 @@ async function loop() {
     if (!video.videoWidth) continue;
     drawOverlay(hudState);
     if (paused || choosing || !ocrReady) { if (!ocrReady) setHud("Loading text reader…"); continue; }
+    stepping = true;
     try { await step(); } catch (e) { console.error(e); }
+    stepping = false;
   }
 }
 async function step() {
@@ -457,7 +477,7 @@ async function step() {
   }
   if (!codes.length) {
     misses++;
-    const tips = [lens.caps.zoom ? "Blurry? Hold the card farther back and raise Zoom." : "Blurry? Hold the card a little farther back.", (lens.caps.focusMode || []).length ? "Tap the card to focus." : "Tilt slightly to cut glare.", "Try the Light button or more light."];
+    const tips = ["Blurry? Press Snap for a sharp, autofocused photo.", lens.caps.zoom ? "Hold the card farther back and raise Zoom." : "Hold the card a little farther back.", (lens.caps.focusMode || []).length ? "Tap the card to focus." : "Tilt slightly to cut glare.", "Still soft? Try another camera in the list below."];
     setHud(misses > 8 ? tips[Math.floor(misses / 8) % tips.length] : "Looking for a set code… keep the card flat inside the frame.");
     return;
   }
@@ -510,24 +530,51 @@ function celebrate() {
   if ($("sound").checked) { try { audioCtx = audioCtx || new AudioContext(); const o = audioCtx.createOscillator(), g = audioCtx.createGain(); o.frequency.value = 1046; g.gain.setValueAtTime(.12, audioCtx.currentTime); g.gain.exponentialRampToValueAtTime(.001, audioCtx.currentTime + .15); o.connect(g).connect(audioCtx.destination); o.start(); o.stop(audioCtx.currentTime + .16); } catch {} }
 }
 
-/* ---------- photo fallback ---------- */
-$("photo").addEventListener("change", async (ev) => {
-  const f = ev.target.files[0]; ev.target.value = ""; if (!f) return;
+/* ---------- still photos: Snap (autofocused full-resolution shot) and picked photos ---------- */
+let readingStill = false;
+async function readStill(blob, framed) {
   if (!ocrReady) { toast("The text reader is still loading."); return; }
-  const img = new Image(); img.src = URL.createObjectURL(f); await img.decode().catch(() => {});
-  toast("Reading photo…");
-  const big = prep(img, 0, 0, img.naturalWidth, img.naturalHeight, Math.min(2400, Math.max(1200, img.naturalHeight)), "dark", false);
-  paused = true;
-  await codeWorker.setParameters({ tessedit_pageseg_mode: "11" });
-  const codes = codesIn(await ocr(codeWorker, big));
-  await codeWorker.setParameters({ tessedit_pageseg_mode: "7" });
-  let ed = null;
-  if (codes.length) { await textWorker.setParameters({ tessedit_pageseg_mode: "11" }); ed = editionIn(await ocr(textWorker, big)); await textWorker.setParameters({ tessedit_pageseg_mode: "7" }); }
+  if (readingStill) return; readingStill = true;
+  paused = true; while (stepping) await new Promise(r => setTimeout(r, 50));
+  setHud("Reading photo…", "locked"); $("snapBtn").disabled = true;
+  let codes = [], ed = null;
+  try {
+    const bmp = await createImageBitmap(blob, { imageOrientation: "from-image" });
+    const W = bmp.width, H = bmp.height; let mode = "dark";
+    if (framed) { // taken through the frame: read the strips where the guide says they are
+      const g = guide(W, H);
+      for (const m of ["dark", "light"]) { const b = bandRect(g, BANDS.code); codes = codesIn(await ocr(codeWorker, prep(bmp, b.x, b.y, b.w, b.h, 110, m))); if (codes.length) { mode = m; break; } }
+      if (!codes.length) { const p = bandRect(g, BANDS.pend); codes = codesIn(await ocr(codeWorker, prep(bmp, p.x, p.y, p.w, p.h, 110, "dark"))); }
+      if (codes.length) { const e = bandRect(g, BANDS.edition); ed = editionIn(await ocr(textWorker, prep(bmp, e.x, e.y, e.w, e.h, 110, mode))); }
+    }
+    if (!codes.length) { // anywhere in the picture
+      const s = Math.min(1, 2000 / H), c = document.createElement("canvas"); c.width = Math.round(W * s); c.height = Math.round(H * s); c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+      // Try the photo as-is first (the reader copes with real-world light), then a cleaned black-and-white copy
+      await textWorker.setParameters({ tessedit_pageseg_mode: "11" });
+      for (const pic of [c, () => prep(c, 0, 0, c.width, c.height, c.height, "dark", false)]) {
+        const txt = await ocr(textWorker, typeof pic === "function" ? pic() : pic);        codes = codesIn(txt); if (codes.length) { ed = editionIn(txt); break; }
+      }
+      await textWorker.setParameters({ tessedit_pageseg_mode: "7" });
+    }
+    bmp.close?.();
+  } catch (e) { console.error(e); toast("That photo couldn't be read."); }
+  readingStill = false; $("snapBtn").disabled = false;
   paused = $("pauseBtn").getAttribute("aria-pressed") === "true";
-  URL.revokeObjectURL(img.src);
-  if (!codes.length) { toast("No set code found in that photo. Try a closer shot, or search by name."); return; }
+  if (!codes.length) { setHud("No set code in that photo. Snap again a little farther back, or with more light."); return; }
   await recognized(codes[0], { first: ed === "first" ? 1 : 0, limited: ed === "limited" ? 1 : 0 }, true);
+}
+$("photo").addEventListener("change", (ev) => { const f = ev.target.files[0]; ev.target.value = ""; if (f) readStill(f, false); });
+$("snapInput").addEventListener("change", (ev) => { const f = ev.target.files[0]; ev.target.value = ""; if (f) readStill(f, false); });
+$("snapBtn").addEventListener("click", async () => {
+  const track = stream?.getVideoTracks()[0];
+  // ImageCapture (Chrome on Android) takes a proper photo: the camera autofocuses and uses full sensor resolution.
+  if (track && track.readyState === "live" && "ImageCapture" in window) {
+    try { setHud("Focusing…", "locked"); const blob = await new ImageCapture(track).takePhoto(); celebrateSnap(); await readStill(blob, true); return; }
+    catch (e) { console.warn("takePhoto failed", e); }
+  }
+  $("snapInput").click(); // otherwise open the phone's own camera app, which focuses properly
 });
+function celebrateSnap() { $("flash").classList.add("on"); requestAnimationFrame(() => requestAnimationFrame(() => $("flash").classList.remove("on"))); }
 
 /* ---------- storage ---------- */
 const KEY = "duel-vault-live-v1";
@@ -660,7 +707,7 @@ function clearAsk() {
 $("clearBtn").addEventListener("click", clearAsk);
 
 // Test hook: feed any MediaStream (e.g. a canvas captureStream) in place of the camera.
-window.duelVault = { useStream, codesIn, editionIn,
+window.duelVault = { useStream, codesIn, editionIn, pickMainBack, readStill,
   async debugBand(name = "code", mode = "dark") { const b = bandRect(guide(), BANDS[name]); const c = prep(video, b.x, b.y, b.w, b.h, 110, mode); return { img: c.toDataURL(), text: await ocr(name === "edition" ? textWorker : codeWorker, c) }; } };
 
 render();
