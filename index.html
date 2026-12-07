@@ -47,6 +47,10 @@ header p { margin: 2px 0 0; color: var(--muted); max-width: 62ch; }
 .offline p { margin: 0; max-width: 40ch; }
 .flash { position: absolute; inset: 0; background: #5CC98F; opacity: 0; pointer-events: none; transition: opacity .35s; }
 .flash.on { opacity: .35; transition: none; }
+.focus-ring { position: absolute; width: 64px; height: 64px; margin: -32px 0 0 -32px; border: 2px solid #E2B54A; border-radius: 50%; pointer-events: none; animation: ring .9s ease-out forwards; }
+@keyframes ring { from { transform: scale(1.4); opacity: 1; } to { transform: scale(1); opacity: 0; } }
+.finder { cursor: crosshair; }
+input[type=range] { accent-color: var(--accent); width: 110px; }
 
 .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .btn { font: 600 .88rem var(--body); border-radius: 8px; padding: 8px 13px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); cursor: pointer; display: inline-flex; align-items: center; gap: 6px; text-decoration: none; }
@@ -139,6 +143,8 @@ footer { font-size: .78rem; color: var(--muted); }
         <button class="btn" id="pauseBtn" aria-pressed="false" disabled>Pause</button>
         <select id="camSel" aria-label="Camera" hidden></select>
         <button class="btn" id="torchBtn" aria-pressed="false" hidden>Light</button>
+        <label class="field" id="zoomWrap" hidden>Zoom <input type="range" id="zoom" aria-label="Zoom"> <span class="num" id="zoomVal"></span></label>
+        <span class="field" id="focusWrap" hidden><label for="focus">Focus</label> <input type="range" id="focus" aria-label="Manual focus distance"> <button class="btn small" id="focusAuto" aria-pressed="true">Auto</button></span>
         <label class="field">New cards are <select id="defCond" aria-label="Default condition"><option>NM</option><option>LP</option><option>MP</option><option>HP</option><option>DMG</option></select></label>
         <label class="field"><input type="checkbox" id="askRarity" checked> Ask rarity when a print has several</label>
         <label class="field"><input type="checkbox" id="sound" checked> Beep</label>
@@ -327,7 +333,7 @@ const BANDS = {
 };
 function guide() {
   const vw = video.videoWidth, vh = video.videoHeight;
-  let gh = vh * .88, gw = gh * 59 / 86; if (gw > vw * .92) { gw = vw * .92; gh = gw * 86 / 59; }
+  let gh = vh * .8, gw = gh * 59 / 86; if (gw > vw * .92) { gw = vw * .92; gh = gw * 86 / 59; }
   return { x: (vw - gw) / 2, y: (vh - gh) / 2, w: gw, h: gh };
 }
 const bandRect = (g, b) => ({ x: g.x + g.w * b.x, y: g.y + g.h * b.y, w: g.w * b.w, h: g.h * b.h });
@@ -371,15 +377,53 @@ async function useStream(s) {
   $("offline").hidden = true; $("pauseBtn").disabled = false;
   const track = s.getVideoTracks()[0]; const caps = track.getCapabilities ? track.getCapabilities() : {};
   $("torchBtn").hidden = !caps.torch;
+  await setupLens(track, caps);
   if (!running) { running = true; loop(); }
 }
+
+/* ---------- focus and zoom (where the phone's browser exposes them) ---------- */
+let lens = { track: null, caps: {} };
+const applyC = (c) => lens.track.applyConstraints({ advanced: [c] }).catch(() => {});
+async function setupLens(track, caps) {
+  lens = { track, caps };
+  const modes = caps.focusMode || [];
+  if (modes.includes("continuous")) await applyC({ focusMode: "continuous" });
+  // Zoom lets you hold the card farther away than the lens's minimum focus distance and still fill the frame.
+  const z = $("zoom");
+  if (caps.zoom && caps.zoom.max > caps.zoom.min) {
+    z.min = caps.zoom.min; z.max = caps.zoom.max; z.step = caps.zoom.step || 0.1;
+    let saved = null; try { saved = +localStorage.getItem("dvl-zoom"); } catch {}
+    const start = saved && saved >= caps.zoom.min && saved <= caps.zoom.max ? saved : Math.min(caps.zoom.max, Math.max(caps.zoom.min, 2));
+    z.value = start; await applyC({ zoom: start }); $("zoomVal").textContent = (+start).toFixed(1) + "×"; $("zoomWrap").hidden = false;
+  } else $("zoomWrap").hidden = true;
+  const f = $("focus");
+  if (caps.focusDistance && modes.includes("manual") && caps.focusDistance.max > caps.focusDistance.min) {
+    f.min = caps.focusDistance.min; f.max = caps.focusDistance.max; f.step = caps.focusDistance.step || 0.01;
+    f.value = (caps.focusDistance.min + caps.focusDistance.max) / 2; $("focusWrap").hidden = false;
+  } else $("focusWrap").hidden = true;
+}
+$("zoom").addEventListener("input", () => { const v = +$("zoom").value; $("zoomVal").textContent = v.toFixed(1) + "×"; applyC({ zoom: v }); try { localStorage.setItem("dvl-zoom", v); } catch {} });
+$("focus").addEventListener("input", () => { applyC({ focusMode: "manual", focusDistance: +$("focus").value }); $("focusAuto").setAttribute("aria-pressed", "false"); });
+$("focusAuto").addEventListener("click", () => { const m = lens.caps.focusMode || []; applyC({ focusMode: m.includes("continuous") ? "continuous" : "single-shot" }); $("focusAuto").setAttribute("aria-pressed", "true"); });
+// Tap the picture to focus there
+$("finder").addEventListener("click", (ev) => {
+  if (!lens.track || !$("offline").hidden) return;
+  const r = $("finder").getBoundingClientRect(); const clamp = (v) => Math.min(1, Math.max(0, v));
+  const x = clamp((ev.clientX - r.left) / r.width), y = clamp((ev.clientY - r.top) / r.height);
+  const ring = el("div", { class: "focus-ring" }); ring.style.left = (x * 100) + "%"; ring.style.top = (y * 100) + "%"; $("finder").append(ring); setTimeout(() => ring.remove(), 900);
+  const m = lens.caps.focusMode || [];
+  if (!m.length) { toast("This browser doesn't let pages control focus. Move the card a little farther away until it's sharp."); return; }
+  const c = { pointsOfInterest: [{ x, y }] };
+  if (m.includes("single-shot")) c.focusMode = "single-shot";
+  applyC(c).then(() => { if (m.includes("continuous") && $("focusAuto").getAttribute("aria-pressed") === "true") setTimeout(() => applyC({ focusMode: "continuous" }), 1500); });
+});
 $("startBtn").addEventListener("click", () => startCamera());
 $("camSel").addEventListener("change", () => startCamera($("camSel").value));
 $("torchBtn").addEventListener("click", async () => { const on = $("torchBtn").getAttribute("aria-pressed") !== "true"; try { await stream.getVideoTracks()[0].applyConstraints({ advanced: [{ torch: on }] }); $("torchBtn").setAttribute("aria-pressed", on); } catch { toast("This camera's light can't be switched on here."); } });
 $("pauseBtn").addEventListener("click", () => { paused = !paused; $("pauseBtn").setAttribute("aria-pressed", paused); $("pauseBtn").textContent = paused ? "Resume" : "Pause"; setHud(paused ? "Paused" : "Looking for a set code…"); });
 
 /* ---------- live recognition loop ---------- */
-let hudState = ""; const history = []; let frame = 0; let lastMode = null; let cooldown = null; let choosing = false;
+let hudState = ""; const history = []; let frame = 0; let lastMode = null; let misses = 0; let cooldown = null; let choosing = false;
 const edVotes = new Map();
 function setHud(text, state = "") { $("hud").textContent = text; $("hud").className = state; if (state !== hudState) { hudState = state; drawOverlay(state); } }
 async function loop() {
@@ -411,7 +455,13 @@ async function step() {
     if (cooldown.changed && cooldown.gone >= 4 && Date.now() - cooldown.seen > 2000) cooldown = null;
     else if (!codes.length) { setHud(`${cooldown.name} added. Show the next card.`, "cool"); return; }
   }
-  if (!codes.length) { setHud("Looking for a set code… fill the frame and keep the card flat."); return; }
+  if (!codes.length) {
+    misses++;
+    const tips = [lens.caps.zoom ? "Blurry? Hold the card farther back and raise Zoom." : "Blurry? Hold the card a little farther back.", (lens.caps.focusMode || []).length ? "Tap the card to focus." : "Tilt slightly to cut glare.", "Try the Light button or more light."];
+    setHud(misses > 8 ? tips[Math.floor(misses / 8) % tips.length] : "Looking for a set code… keep the card flat inside the frame.");
+    return;
+  }
+  misses = 0;
   const code = codes.find(c => c !== cooldown?.code); if (!code) return;
   const e = bandRect(g, BANDS.edition); const ed = editionIn(await ocr(textWorker, prep(video, e.x, e.y, e.w, e.h, 110, mode)));
   const v = edVotes.get(code) || { first: 0, limited: 0 }; if (ed) v[ed]++; edVotes.set(code, v);
